@@ -1,0 +1,1 @@
+Temporary trigger file for the isolated ZeroTier cross-build workflow. This branch will be deleted after build.
