@@ -1,0 +1,96 @@
+name: Build ZeroTier MIPSEL router binary
+
+on:
+  push:
+    branches:
+      - tmp/zerotier-mipsel-build
+    paths:
+      - .github/workflows/zerotier-mipsel-build.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 45
+    steps:
+      - name: Install host compatibility libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential wget curl bzip2 file binutils libncurses5 libtinfo5
+
+      - name: Download and verify MT7620 MIPSEL uClibc toolchain
+        shell: bash
+        run: |
+          set -euxo pipefail
+          SDK_URL="https://archive.openwrt.org/chaos_calmer/15.05.1/ramips/mt7620/OpenWrt-SDK-15.05.1-ramips-mt7620_gcc-4.8-linaro_uClibc-0.9.33.2.Linux-x86_64.tar.bz2"
+          SDK_SHA="95cc1b70e73371449028c7c1d40024af82b2fcadf31ad632ad31486d6b48c10a"
+          wget -q "$SDK_URL" -O sdk.tar.bz2
+          echo "$SDK_SHA  sdk.tar.bz2" | sha256sum -c -
+          mkdir sdk
+          tar -xjf sdk.tar.bz2 -C sdk --strip-components=1
+          TOOLCHAIN="$(find "$PWD/sdk/staging_dir" -maxdepth 1 -type d -name 'toolchain-mipsel_24kec*' | head -n1)"
+          test -n "$TOOLCHAIN"
+          echo "$TOOLCHAIN/bin" >> "$GITHUB_PATH"
+          echo "STAGING_DIR=$TOOLCHAIN" >> "$GITHUB_ENV"
+          "$TOOLCHAIN/bin/mipsel-openwrt-linux-gcc" -v
+
+      - name: Download ZeroTier 1.5.0 source
+        run: |
+          set -euxo pipefail
+          wget -q https://codeload.github.com/zerotier/ZeroTierOne/tar.gz/refs/tags/1.5.0 -O zerotier.tar.gz
+          mkdir source
+          tar -xzf zerotier.tar.gz -C source --strip-components=1
+          test -f source/Makefile
+
+      - name: Cross compile
+        shell: bash
+        run: |
+          set -euxo pipefail
+          cd source
+          export CC=mipsel-openwrt-linux-gcc
+          export CXX=mipsel-openwrt-linux-g++
+          export AR=mipsel-openwrt-linux-ar
+          export RANLIB=mipsel-openwrt-linux-ranlib
+          export STRIP=mipsel-openwrt-linux-strip
+          # First try a self-contained binary; fall back to the toolchain's runtime libraries if unavailable.
+          if make -j2 ZT_STATIC=1 ZT_SSO_SUPPORTED=0 ZT_NONFREE=0 ZT_EMBEDDED=1; then
+            echo static > ../link-mode.txt
+          else
+            make clean || true
+            make -j2 ZT_SSO_SUPPORTED=0 ZT_NONFREE=0 ZT_EMBEDDED=1
+            echo dynamic > ../link-mode.txt
+          fi
+          test -s zerotier-one
+          "$STRIP" --strip-unneeded zerotier-one
+          file zerotier-one
+          readelf -h zerotier-one | grep -E 'Class:|Data:|Machine:'
+          mkdir -p ../package/bin ../package/lib
+          cp zerotier-one ../package/bin/
+          ln -sf zerotier-one ../package/bin/zerotier-cli
+          ln -sf zerotier-one ../package/bin/zerotier-idtool
+          if grep -q '^dynamic$' ../link-mode.txt; then
+            for lib in libstdc++.so.6 libgcc_s.so.1; do
+              p="$(find "$STAGING_DIR" -name "$lib*" -type f | sort | head -n1 || true)"
+              if [ -n "$p" ]; then cp -L "$p" ../package/lib/"$lib"; fi
+            done
+          fi
+          cp ../link-mode.txt ../package/
+          cat > ../package/README.txt <<'EOF'
+          ZeroTier 1.5.0 for MIPSEL / MT7620 / uClibc 0.9.33.2 / Linux 3.4.x
+          Copy bin/ and lib/ (if present) to a writable USB directory.
+          Start with: LD_LIBRARY_PATH=/path/to/lib /path/to/bin/zerotier-one -d
+          Keep the identity files in the same persistent home directory.
+          This binary is cross-compiled; validate on the target router before enabling at boot.
+          EOF
+          tar -czf ../zerotier-mipsel-mt7620.tar.gz -C ../package .
+
+      - name: Upload binary package
+        uses: actions/upload-artifact@v4
+        with:
+          name: zerotier-mipsel-mt7620
+          path: zerotier-mipsel-mt7620.tar.gz
+          if-no-files-found: error
+          retention-days: 7
